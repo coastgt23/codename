@@ -1,0 +1,8 @@
+{
+  "framework": null,
+  "functions": {
+    "server.js": {
+      "maxDuration": 60
+    }
+  }
+}

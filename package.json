@@ -1,0 +1,14 @@
+{
+  "name": "codename-online-battle",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Codename Engine 1.0.1 online 1v1 score battle prototype.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
