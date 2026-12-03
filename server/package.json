@@ -1,0 +1,14 @@
+{
+  "name": "codename-online-battle-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tiny zero-dependency HTTP relay for Codename Engine 1.0.1 online score battles.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
