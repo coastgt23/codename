@@ -3,6 +3,10 @@
   "framework": null,
   "rewrites": [
     {
+      "source": "/",
+      "destination": "/api/index?route=health"
+    },
+    {
       "source": "/health",
       "destination": "/api/index?route=health"
     },

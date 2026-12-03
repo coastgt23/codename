@@ -1,7 +1,7 @@
 'use strict';
 
 // Codename Online Battle - zero-dependency HTTP polling relay.
-// Designed for free managed hosts (Render/Koyeb/Railway/etc.), no VPS required.
+// Designed for free managed hosts (Vercel/Render/Koyeb/Railway), no VPS required.
 // Codename Engine 1.0.1 talks to this with openfl.net.URLLoader.
 
 const http = require('http');
@@ -13,9 +13,11 @@ const MAX_BODY = 16 * 1024;
 const MAX_NAME = 24;
 const MAX_CODE = 12;
 const CLIENT_TTL_MS = 90 * 1000;
-const EMPTY_ROOM_TTL_MS = 60 * 1000;
 const MAX_UPDATES_PER_SEC = 10;
 const MAX_SCORE_STEP = 5000;
+const START_COUNTDOWN_MS = 4000;
+const STALE_GUEST_MS = 12 * 1000;
+const SERVICE_VERSION = 3;
 
 /** @type {Map<number, any>} */
 const clients = new Map();
@@ -48,8 +50,10 @@ function ok(res, extra) {
   sendJson(res, 200, Object.assign({ ok: true }, extra || {}));
 }
 
+// Client-side URLLoader implementations often turn HTTP 4xx/5xx into ioError
+// and hide the JSON body, so application errors are returned as HTTP 200.
 function fail(res, message, status) {
-  sendJson(res, status || 400, { ok: false, error: String(message) });
+  sendJson(res, status || 200, { ok: false, error: String(message) });
 }
 
 function cleanString(value, max) {
@@ -126,6 +130,7 @@ function getClient(id) {
 }
 
 function peerInfo(id) {
+  if (id == null) return null;
   const client = clients.get(id);
   if (!client) return null;
   return { id: client.id, name: client.name };
@@ -150,37 +155,75 @@ function bump(room) {
   room.updated = now();
 }
 
-function leaveRoom(client) {
+function resetMatch(room) {
+  room.phase = 'waiting';
+  room.scores = {};
+  room.finals = {};
+  room.finished = {};
+  room.result = null;
+  room.startAt = null;
+  room.startedAt = null;
+}
+
+function leaveRoom(client, result) {
   const room = roomOf(client);
   if (!room) return;
 
   if (room.hostId === client.id) room.hostId = null;
   if (room.guestId === client.id) room.guestId = null;
   client.roomCode = null;
-  bump(room);
 
   if (room.hostId == null && room.guestId == null) {
     rooms.delete(room.code);
     return;
   }
 
-  if (room.hostId == null && room.guestId != null) room.hostId = room.guestId;
+  // Promote the remaining player so a room is never left without a host.
+  if (room.hostId == null && room.guestId != null) {
+    room.hostId = room.guestId;
+    room.guestId = null;
+  }
   if (room.guestId === room.hostId) room.guestId = null;
-  room.phase = 'waiting';
-  room.scores = {};
-  room.finished = {};
-  room.result = null;
+
+  if (result) {
+    room.phase = 'finished';
+    room.result = result;
+    room.startAt = null;
+  } else {
+    resetMatch(room);
+  }
+  bump(room);
+}
+
+function rowFor(room, id) {
+  if (id == null) return null;
+  const info = peerInfo(id);
+  const score = (room.finals && room.finals[id]) || (room.scores && room.scores[id]) || {
+    s: 0, a: 0, m: 0, c: 0
+  };
+  return Object.assign({}, score, {
+    id,
+    name: info ? info.name : 'Player'
+  });
 }
 
 function stateFor(room, client) {
   const rivalId = room.hostId === client.id ? room.guestId : room.hostId;
+  const startInMs = room.phase === 'playing' && room.startAt
+    ? Math.max(0, room.startAt - now())
+    : 0;
+
   return {
     ok: true,
     t: 'state',
     code: room.code,
     seq: room.seq,
+    round: room.round || 0,
     host: peerInfo(room.hostId),
     guest: peerInfo(room.guestId),
+    you: peerInfo(client.id),
+    isHost: room.hostId === client.id,
+    rival: rivalId != null ? peerInfo(rivalId) : null,
     song: room.song,
     diff: room.diff,
     phase: room.phase,
@@ -188,6 +231,8 @@ function stateFor(room, client) {
     rivalScore: rivalId != null ? (room.scores[rivalId] || null) : null,
     rivalFinished: rivalId != null && room.finished[rivalId] === true,
     result: room.result || null,
+    startAt: room.startAt || null,
+    startInMs,
     serverTime: now()
   };
 }
@@ -217,24 +262,37 @@ function applyScore(room, client, payload, isFinal) {
   return next;
 }
 
-function decideWinner(room) {
+function decideWinnerId(room) {
   const aId = room.hostId;
   const bId = room.guestId;
   const a = room.finals[aId];
   const b = room.finals[bId];
   if (!a || !b) return null;
 
-  const aRow = Object.assign({ id: aId, name: peerInfo(aId).name }, a);
-  const bRow = Object.assign({ id: bId, name: peerInfo(bId).name }, b);
-
-  if (aRow.s !== bRow.s) return aRow.s > bRow.s ? aRow : bRow;
-  if (aRow.a !== bRow.a) return aRow.a > bRow.a ? aRow : bRow;
-  if (aRow.m !== bRow.m) return aRow.m < bRow.m ? aRow : bRow;
+  if (a.s !== b.s) return a.s > b.s ? aId : bId;
+  if (a.a !== b.a) return a.a > b.a ? aId : bId;
+  if (a.m !== b.m) return a.m < b.m ? aId : bId;
   return null;
 }
 
+function makeResult(room, winnerId, reason) {
+  const winner = winnerId != null ? rowFor(room, winnerId) : null;
+  return {
+    winnerId: winnerId != null ? winnerId : null,
+    winnerName: winner ? winner.name : null,
+    reason: reason || 'score',
+    rows: [rowFor(room, room.hostId), rowFor(room, room.guestId)]
+  };
+}
+
 function handleHealth(_req, res) {
-  ok(res, { service: 'codename-online-battle', version: 1, uptime: process.uptime() });
+  ok(res, {
+    service: 'codename-online-battle',
+    version: SERVICE_VERSION,
+    uptime: process.uptime(),
+    rooms: rooms.size,
+    players: clients.size
+  });
 }
 
 function handleHost(req, res, body) {
@@ -243,11 +301,20 @@ function handleHost(req, res, body) {
 
   client.name = cleanString(body.name, MAX_NAME) || ('Player ' + client.id);
   let code = cleanCode(body.code) || randomCode();
-  while (rooms.has(code) && rooms.get(code).updated > now() - CLIENT_TTL_MS) {
-    code = randomCode();
+
+  const existing = rooms.get(code);
+  if (existing && existing.hostId !== client.id) {
+    const host = clients.get(existing.hostId);
+    const hostActive = host && now() - host.lastSeen < STALE_GUEST_MS;
+    if (hostActive || now() - existing.updated < 5000) {
+      return fail(res, 'Room code ' + code + ' is already in use. Change HOST_CODE.');
+    }
+    rooms.delete(code);
   }
 
   leaveRoom(client);
+  if (rooms.has(code)) rooms.delete(code);
+
   const room = {
     code,
     hostId: client.id,
@@ -259,6 +326,9 @@ function handleHost(req, res, body) {
     finals: {},
     finished: {},
     result: null,
+    round: 0,
+    startAt: null,
+    startedAt: null,
     seq: 0,
     created: now(),
     updated: now()
@@ -267,7 +337,7 @@ function handleHost(req, res, body) {
   rooms.set(code, room);
   client.roomCode = code;
   bump(room);
-  ok(res, { id: client.id, code: room.code });
+  ok(res, { id: client.id, code: room.code, song: room.song, diff: room.diff, round: room.round });
   console.log(`[room] ${code} hosted by ${client.name} (${room.song}/${room.diff})`);
 }
 
@@ -279,19 +349,21 @@ function handleJoin(req, res, body) {
   const code = cleanCode(body.code);
   const room = rooms.get(code);
   if (!room) return fail(res, 'Room ' + (code || '?') + ' does not exist.');
-  if (room.guestId != null && room.guestId !== client.id) return fail(res, 'That room is full.');
   if (room.hostId === client.id) return fail(res, 'You are already hosting that room.');
+
+  if (room.guestId != null && room.guestId !== client.id) {
+    const existingGuest = clients.get(room.guestId);
+    if (existingGuest && now() - existingGuest.lastSeen < STALE_GUEST_MS) {
+      return fail(res, 'That room is full.');
+    }
+  }
 
   leaveRoom(client);
   room.guestId = client.id;
   client.roomCode = code;
-  room.phase = 'waiting';
-  room.scores = {};
-  room.finals = {};
-  room.finished = {};
-  room.result = null;
+  resetMatch(room);
   bump(room);
-  ok(res, { id: client.id, code: room.code });
+  ok(res, { id: client.id, code: room.code, song: room.song, diff: room.diff, round: room.round });
   console.log(`[room] ${client.name} joined ${code}`);
 }
 
@@ -318,14 +390,26 @@ function handleStart(req, res, body) {
 
   room.song = cleanString(body.song, 64) || room.song;
   room.diff = cleanString(body.diff, 32) || room.diff;
+  room.round = (room.round || 0) + 1;
   room.phase = 'playing';
   room.scores = {};
   room.finals = {};
   room.finished = {};
   room.result = null;
+  room.startedAt = now();
+  room.startAt = now() + START_COUNTDOWN_MS;
   bump(room);
-  ok(res, { started: true });
-  console.log(`[match] ${room.code} started ${room.song}/${room.diff}`);
+
+  ok(res, {
+    started: true,
+    round: room.round,
+    startAt: room.startAt,
+    startInMs: START_COUNTDOWN_MS,
+    serverTime: now(),
+    song: room.song,
+    diff: room.diff
+  });
+  console.log(`[match] ${room.code} round ${room.round} starts ${room.song}/${room.diff}`);
 }
 
 function handleScore(req, res, body) {
@@ -333,6 +417,9 @@ function handleScore(req, res, body) {
   const room = roomOf(client);
   if (!inRoom(room, client)) return fail(res, 'Join or host a room first.');
   if (room.phase !== 'playing') return ok(res, { ignored: true });
+  if (room.startAt != null && now() < room.startAt) {
+    return ok(res, { ignored: true, reason: 'countdown' });
+  }
 
   const song = cleanString(body.song, 64);
   const diff = cleanString(body.diff, 32);
@@ -357,30 +444,29 @@ function handleFinish(req, res, body) {
   const client = getClient(body.id);
   const room = roomOf(client);
   if (!inRoom(room, client)) return fail(res, 'Join or host a room first.');
-  if (room.phase !== 'playing' && room.phase !== 'finished') return ok(res, { ignored: true });
+  if (room.phase === 'finished' && room.result && room.result.reason === 'forfeit') {
+    return ok(res, { result: room.result, alreadyFinished: true });
+  }
+  if (room.phase !== 'playing' && room.phase !== 'finished') {
+    return ok(res, { ignored: true });
+  }
 
-  applyScore(room, client, body, true);
-  room.finals[client.id] = Object.assign({}, room.scores[client.id]);
+  const score = applyScore(room, client, body, true);
+  room.finals[client.id] = Object.assign({}, score);
   room.finished[client.id] = true;
   bump(room);
 
   if (!room.finished[room.hostId] || !room.finished[room.guestId]) {
-    return ok(res, { waitingForRival: true });
+    return ok(res, { waitingForRival: true, round: room.round });
   }
 
-  const winner = decideWinner(room);
+  const winnerId = decideWinnerId(room);
   room.phase = 'finished';
-  room.result = {
-    winnerId: winner ? winner.id : null,
-    winnerName: winner ? winner.name : null,
-    rows: [
-      Object.assign({ id: room.hostId, name: peerInfo(room.hostId).name }, room.finals[room.hostId]),
-      Object.assign({ id: room.guestId, name: peerInfo(room.guestId).name }, room.finals[room.guestId])
-    ]
-  };
+  room.startAt = null;
+  room.result = makeResult(room, winnerId, 'score');
   bump(room);
-  ok(res, { result: room.result });
-  console.log(`[match] ${room.code} finished: ${winner ? winner.name : 'tie'}`);
+  ok(res, { result: room.result, round: room.round });
+  console.log(`[match] ${room.code} round ${room.round} finished: ${winnerId != null ? winnerId : 'tie'}`);
 }
 
 function handleState(req, res, body) {
@@ -393,22 +479,48 @@ function handleState(req, res, body) {
   if (!room) return fail(res, 'Room does not exist.');
   if (!inRoom(room, client)) return fail(res, 'You are not in that room.');
 
+  room.updated = now();
   ok(res, stateFor(room, client));
 }
 
 function handleLeave(req, res, body) {
   const client = getClient(body.id);
   if (!client) return ok(res, { left: true });
-  leaveRoom(client);
-  ok(res, { left: true });
+
+  const room = roomOf(client);
+  let result = null;
+
+  if (room && room.phase === 'playing' && room.hostId != null && room.guestId != null && inRoom(room, client)) {
+    const otherId = room.hostId === client.id ? room.guestId : room.hostId;
+    const other = rowFor(room, otherId);
+    result = {
+      winnerId: otherId,
+      winnerName: other ? other.name : null,
+      reason: 'forfeit',
+      rows: [rowFor(room, room.hostId), rowFor(room, room.guestId)]
+    };
+  }
+
+  leaveRoom(client, result);
+  ok(res, { left: true, result });
 }
 
 async function handleRequest(req, res) {
-  if (req.method === 'OPTIONS') return sendJson(res, 204, {});
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, CORS);
+    return res.end();
+  }
 
   const url = new URL(req.url || '/', 'http://localhost');
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
+  if (req.method === 'GET' && (path === '/' || path === '/api')) {
+    return ok(res, {
+      service: 'codename-online-battle',
+      version: SERVICE_VERSION,
+      endpoints: ['/health', '/api/session', '/api/host', '/api/join', '/api/start', '/api/score', '/api/finish', '/api/state', '/api/leave']
+    });
+  }
   if (req.method === 'GET' && path === '/health') return handleHealth(req, res);
   if (req.method === 'GET' && path === '/api/state') {
     return handleState(req, res, {
@@ -464,6 +576,7 @@ if (require.main === module) {
     }
     for (const [code, room] of rooms.entries()) {
       if (room.hostId == null && room.guestId == null) rooms.delete(code);
+      else if (room.updated < now() - 30 * 60 * 1000) rooms.delete(code);
     }
   }, 30000).unref();
 }
