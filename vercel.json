@@ -1,8 +1,4 @@
 {
-  "framework": null,
-  "functions": {
-    "server.js": {
-      "maxDuration": 60
-    }
-  }
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null
 }
